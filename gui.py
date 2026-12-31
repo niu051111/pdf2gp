@@ -1,8 +1,11 @@
 """Self-contained Tkinter front-end for the PDF tab -> GP5 converter."""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
+import time
 from pathlib import Path
 import queue
 import sys
@@ -20,6 +23,49 @@ sys.path.insert(0, str(_BUNDLE / "vendor"))
 sys.path.insert(0, str(_BUNDLE))
 import writer
 
+
+# ---- 28-day trial ----
+TRIAL_DAYS = 28
+_TRIAL_SALT = "pdf2gp-trial-v1-niu"
+
+def _trial_path() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / ".pdf2gp_trial.dat"
+
+def _trial_sign(first: float, last: float) -> str:
+    return hashlib.sha256(f"{_TRIAL_SALT}|{first:.0f}|{last:.0f}".encode()).hexdigest()
+
+def check_trial():
+    """Return (ok, remaining_days, message). Locks on clock rollback/tamper/expiry."""
+    now = time.time()
+    path = _trial_path()
+    first = last = None
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            first, last = float(data["f"]), float(data["l"])
+            if data.get("s") != _trial_sign(first, last):
+                return False, 0, "试用记录已损坏，无法继续使用。"
+        except Exception:
+            return False, 0, "试用记录已损坏，无法继续使用。"
+    if first is None:
+        first = last = now
+    if now < last - 300:  # clock moved backwards >5 min
+        return False, 0, "检测到系统时间被回拨，试用已锁定。"
+    elapsed = now - first
+    if elapsed > TRIAL_DAYS * 86400:
+        return False, 0, f"{TRIAL_DAYS} 天试用期已结束，感谢使用。"
+    remaining = max(1, math.ceil(TRIAL_DAYS - elapsed / 86400))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"f": first, "l": now, "s": _trial_sign(first, now)}), encoding="utf-8")
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.kernel32.SetFileAttributesW(str(path), 0x02)  # hidden
+    except Exception:
+        pass
+    return True, remaining, f"试用版 · 剩余 {remaining} 天"
+
 INK = "#203238"
 MUTED = "#5a6d76"
 ACCENT = "#176b87"
@@ -27,7 +73,8 @@ BG = "#f2f6f7"
 
 
 class App:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, trial_msg: str = ""):
+        self.trial_msg = trial_msg
         self.root = root
         self.files: list[Path] = []
         self.known: set[str] = set()
@@ -36,7 +83,7 @@ class App:
         self.cancel = threading.Event()
         self.results: list[dict] = []
         self.errors: list[tuple[str, str]] = []
-        root.title("PDF 六线谱 → GP5 · 牛牛谱译")
+        root.title("PDF 六线谱 → GP5 · 牛牛谱译（试用版）" + (f" · {trial_msg}" if trial_msg else ""))
         root.geometry("940x700")
         root.minsize(780, 600)
         root.configure(bg=BG)
@@ -56,7 +103,7 @@ class App:
         header.pack(fill="x"); header.pack_propagate(False)
         hi = tk.Frame(header, bg=ACCENT); hi.pack(fill="both", expand=True, padx=26)
         tk.Label(hi, text="PDF 六线谱 → Guitar Pro 5", bg=ACCENT, fg="white", font=("Microsoft YaHei UI", 20, "bold")).pack(anchor="w", pady=(15, 2))
-        tk.Label(hi, text="读取矢量六线谱的弦位、品位、小节、轨道与演奏技巧，输出可编辑的 .gp5", bg=ACCENT, fg="#c5e2eb").pack(anchor="w")
+        tk.Label(hi, text="读取矢量六线谱，输出可编辑的 .gp5" + (f"　|　{trial_msg}" if trial_msg else ""), bg=ACCENT, fg="#c5e2eb").pack(anchor="w")
         body = ttk.Frame(root, padding=(24, 16, 24, 16)); body.pack(fill="both", expand=True)
         bar = ttk.Frame(body); bar.pack(fill="x")
         self.add_btn = ttk.Button(bar, text="＋ 添加 PDF", command=self.choose)
@@ -223,4 +270,11 @@ class App:
 
 
 if __name__ == "__main__":
-    root = tk.Tk(); App(root); root.mainloop()
+    _ok, _remain, _msg = check_trial()
+    root = tk.Tk()
+    if not _ok:
+        root.withdraw()
+        messagebox.showerror("试用结束", _msg)
+        root.destroy()
+        sys.exit(0)
+    App(root, _msg); root.mainloop()
